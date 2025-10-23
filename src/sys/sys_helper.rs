@@ -54,3 +54,12 @@ pub fn remove_interest(epoll_fd: RawFd, fd: RawFd) -> io::Result<()> {
     ))?;
     Ok(())
 }
+
+pub fn epoll_create() -> io::Result<RawFd> {
+    let fd = syscall!(epoll_create1(0))?;
+    if let Ok(flags) = syscall!(fcntl(fd, libc::F_GETFD)) {
+        let _ = syscall!(fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC));
+    }
+
+    Ok(fd)
+}

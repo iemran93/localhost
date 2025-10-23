@@ -6,7 +6,7 @@ use request::request::*;
 use std::collections::HashMap;
 use std::io;
 use std::net::TcpListener;
-use std::os::unix::io::{AsRawFd, RawFd};
+use std::os::unix::io::AsRawFd;
 use sys::sys_helper::*;
 
 fn main() -> io::Result<()> {
@@ -14,12 +14,23 @@ fn main() -> io::Result<()> {
     let mut events: Vec<libc::epoll_event> = Vec::with_capacity(1024);
     let mut key = 100;
 
-    let listener = TcpListener::bind("127.0.0.1:8000")?;
-    listener.set_nonblocking(true)?;
-    let listener_fd = listener.as_raw_fd();
+    // Multiple listeners
+    let listeners = vec![
+        TcpListener::bind("127.0.0.1:8000")?,
+        TcpListener::bind("127.0.0.1:3000")?,
+    ];
 
     let epoll_fd = epoll_create().expect("can create epoll queue");
-    add_interest(epoll_fd, listener_fd, listener_read_event(key))?;
+
+    // Register all listeners with unique keys
+    let mut listener_keys = Vec::new();
+    for listener in &listeners {
+        listener.set_nonblocking(true)?;
+        let fd = listener.as_raw_fd();
+        add_interest(epoll_fd, fd, listener_read_event(key))?;
+        listener_keys.push((key, fd));
+        key += 1;
+    }
 
     loop {
         println!("requests in flight: {}", request_contexts.len());
@@ -34,53 +45,49 @@ fn main() -> io::Result<()> {
             Err(e) => panic!("error during epoll wait: {}", e),
         };
 
-        // safe  as long as the kernel does nothing wrong - copied from mio
         unsafe { events.set_len(res as usize) };
 
         for ev in &events {
-            match ev.u64 {
-                100 => {
-                    match listener.accept() {
-                        Ok((stream, addr)) => {
-                            stream.set_nonblocking(true)?;
-                            println!("new client: {}", addr);
-                            key += 1;
-                            add_interest(epoll_fd, stream.as_raw_fd(), listener_read_event(key))?;
-                            request_contexts.insert(key, RequestContext::new(stream));
+            let current_key = ev.u64;
+
+            // Check if this is a listener (keys 100, 101)
+            if let Some((_, listener_fd)) = listener_keys.iter().find(|&&(k, _)| k == current_key) {
+                let listener = listeners
+                    .iter()
+                    .find(|l| l.as_raw_fd() == *listener_fd)
+                    .unwrap();
+                match listener.accept() {
+                    Ok((stream, addr)) => {
+                        stream.set_nonblocking(true)?;
+                        println!("new client: {}", addr);
+                        key += 1;
+                        add_interest(epoll_fd, stream.as_raw_fd(), listener_read_event(key))?;
+                        request_contexts.insert(key, RequestContext::new(stream));
+                    }
+                    Err(e) => eprintln!("couldn't accept: {}", e),
+                };
+                modify_interest(epoll_fd, *listener_fd, listener_read_event(current_key))?;
+            }
+            // Client handling (keys >= 102)
+            else {
+                let mut to_delete = None;
+                if let Some(context) = request_contexts.get_mut(&current_key) {
+                    let events: u32 = ev.events;
+                    match events {
+                        v if v as i32 & libc::EPOLLIN == libc::EPOLLIN => {
+                            context.read_cb(current_key, epoll_fd)?;
                         }
-                        Err(e) => eprintln!("couldn't accept: {}", e),
+                        v if v as i32 & libc::EPOLLOUT == libc::EPOLLOUT => {
+                            context.write_cb(current_key, epoll_fd)?;
+                            to_delete = Some(current_key);
+                        }
+                        v => println!("unexpected events: {}", v),
                     };
-                    modify_interest(epoll_fd, listener_fd, listener_read_event(100))?;
                 }
-                key => {
-                    let mut to_delete = None;
-                    if let Some(context) = request_contexts.get_mut(&key) {
-                        let events: u32 = ev.events;
-                        match events {
-                            v if v as i32 & libc::EPOLLIN == libc::EPOLLIN => {
-                                context.read_cb(key, epoll_fd)?;
-                            }
-                            v if v as i32 & libc::EPOLLOUT == libc::EPOLLOUT => {
-                                context.write_cb(key, epoll_fd)?;
-                                to_delete = Some(key);
-                            }
-                            v => println!("unexpected events: {}", v),
-                        };
-                    }
-                    if let Some(key) = to_delete {
-                        request_contexts.remove(&key);
-                    }
+                if let Some(key) = to_delete {
+                    request_contexts.remove(&key);
                 }
             }
         }
     }
-}
-
-fn epoll_create() -> io::Result<RawFd> {
-    let fd = syscall!(epoll_create1(0))?;
-    if let Ok(flags) = syscall!(fcntl(fd, libc::F_GETFD)) {
-        let _ = syscall!(fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC));
-    }
-
-    Ok(fd)
 }
