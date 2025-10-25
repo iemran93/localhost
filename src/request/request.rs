@@ -1,5 +1,7 @@
+use super::request_line::*;
 use crate::response::response::*;
 use crate::sys::sys_helper::*;
+use std::collections::HashMap;
 use std::io;
 use std::io::prelude::*;
 use std::net::TcpStream;
@@ -8,60 +10,97 @@ use std::os::fd::{AsRawFd, RawFd};
 #[derive(Debug)]
 pub struct RequestContext {
     pub stream: TcpStream,
-    pub content_length: usize,
+    pub state: ParserState,
     pub buf: Vec<u8>,
+    pub request_line: RequestLine,
+    pub headers: HashMap<String, String>,
+    pub body: Vec<u8>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ParserState {
+    Init,
+    ParseHeader,
+    Done,
+    ParseBody,
 }
 
 impl RequestContext {
     pub fn new(stream: TcpStream) -> Self {
         Self {
             stream,
-            buf: Vec::new(),
-            content_length: 0,
+            buf: vec![],
+            state: ParserState::Init,
+            request_line: RequestLine::new(),
+            headers: HashMap::new(),
+            body: vec![],
         }
     }
 
     pub fn read_cb(&mut self, key: u64, epoll_fd: RawFd) -> io::Result<()> {
-        let mut buf = [0u8; 4096];
-        match self.stream.read(&mut buf) {
-            Ok(_) => {
-                if let Ok(data) = std::str::from_utf8(&buf) {
-                    self.parse_and_set_content_length(data);
+        while self.state != ParserState::Done {
+            let mut tmp = [0u8; 4069];
+            match self.stream.read(&mut tmp) {
+                Ok(0) => {
+                    //EOF
+                    println!("EOF");
+                    return Ok(());
                 }
-            }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-            Err(e) => {
-                return Err(e);
-            }
-        };
-        self.buf.extend_from_slice(&buf);
-        if self.buf.len() >= self.content_length {
-            println!("got all data: {} bytes", self.buf.len());
-            modify_interest(epoll_fd, self.stream.as_raw_fd(), listener_write_event(key))?;
-        } else {
-            modify_interest(epoll_fd, self.stream.as_raw_fd(), listener_read_event(key))?;
+                Ok(n) => {
+                    if let Ok(data) = std::str::from_utf8(&tmp[..n]) {
+                        println!("reading: {}", data);
+                    }
+                    self.buf.extend_from_slice(&tmp[..n]);
+                    match self.parse() {
+                        Ok(n) => n,
+                        Err(err) => {
+                            println!("error while parse: {}", err);
+                            return Err(io::Error::new(io::ErrorKind::InvalidData, err));
+                        }
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => {
+                    return Err(e);
+                }
+            };
         }
+        modify_interest(epoll_fd, self.stream.as_raw_fd(), listener_read_event(key))?;
         Ok(())
     }
 
-    pub fn parse_and_set_content_length(&mut self, data: &str) {
-        if data.contains("HTTP") {
-            if let Some(content_length) = data
-                .lines()
-                .find(|l| l.to_lowercase().starts_with("content-length: "))
-            {
-                if let Some(len) = content_length
-                    .to_lowercase()
-                    .strip_prefix("content-length: ")
-                {
-                    self.content_length = len.parse::<usize>().expect("content-length is valid");
-                    println!("set content length: {} bytes", self.content_length);
+    pub fn parse(&mut self) -> Result<usize, String> {
+        let mut total_bytes_parsed: usize = 0;
+        loop {
+            match self.state {
+                ParserState::Init => {
+                    // parsing request line
+                    match self.request_line.parse(&self.buf[total_bytes_parsed..]) {
+                        Ok(bc) => {
+                            if bc == 0 {
+                                // need more data
+                                break;
+                            }
+                            total_bytes_parsed += bc + 2;
+                            self.state = ParserState::ParseHeader
+                        }
+                        Err(err) => return Err(err),
+                    }
                 }
+                ParserState::ParseHeader => {
+                    // parsing header(filed lines)
+                }
+                ParserState::ParseBody => {
+                    break;
+                }
+                ParserState::Done => return Err("Trying to read data in done stata!".to_string()),
             }
         }
+        Ok(total_bytes_parsed)
     }
 
     pub fn write_cb(&mut self, key: u64, epoll_fd: RawFd) -> io::Result<()> {
+        println!("write_cb to {}", key);
         match self.stream.write(HTTP_RESP) {
             Ok(_) => println!("answered from request {}", key),
             Err(e) => eprintln!("could not answer to request {}, {}", key, e),

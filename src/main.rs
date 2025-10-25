@@ -74,10 +74,13 @@ fn main() -> io::Result<()> {
                 if let Some(context) = request_contexts.get_mut(&current_key) {
                     let events: u32 = ev.events;
                     match events {
+                        // data ready to read
                         v if v as i32 & libc::EPOLLIN == libc::EPOLLIN => {
                             context.read_cb(current_key, epoll_fd)?;
                         }
+                        // socket ready to write
                         v if v as i32 & libc::EPOLLOUT == libc::EPOLLOUT => {
+                            println!("write to {}", current_key);
                             context.write_cb(current_key, epoll_fd)?;
                             to_delete = Some(current_key);
                         }
