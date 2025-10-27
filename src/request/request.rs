@@ -1,7 +1,7 @@
+use super::headers::*;
 use super::request_line::*;
 use crate::response::response::*;
 use crate::sys::sys_helper::*;
-use std::collections::HashMap;
 use std::io;
 use std::io::prelude::*;
 use std::net::TcpStream;
@@ -13,7 +13,7 @@ pub struct RequestContext {
     pub state: ParserState,
     pub buf: Vec<u8>,
     pub request_line: RequestLine,
-    pub headers: HashMap<String, String>,
+    pub headers: Headers,
     pub body: Vec<u8>,
 }
 
@@ -32,7 +32,7 @@ impl RequestContext {
             buf: vec![],
             state: ParserState::Init,
             request_line: RequestLine::new(),
-            headers: HashMap::new(),
+            headers: Headers::new(),
             body: vec![],
         }
     }
@@ -65,7 +65,16 @@ impl RequestContext {
                 }
             };
         }
-        modify_interest(epoll_fd, self.stream.as_raw_fd(), listener_read_event(key))?;
+        if self.state == ParserState::Done {
+            // write back
+            println!(
+                "Request line: {:?}\nHeaders: {:?}\nBody: {:?}\n",
+                self.request_line, self.headers, self.body
+            );
+            modify_interest(epoll_fd, self.stream.as_raw_fd(), listener_write_event(key))?;
+        } else {
+            modify_interest(epoll_fd, self.stream.as_raw_fd(), listener_read_event(key))?;
+        }
         Ok(())
     }
 
@@ -81,7 +90,7 @@ impl RequestContext {
                                 // need more data
                                 break;
                             }
-                            total_bytes_parsed += bc + 2;
+                            total_bytes_parsed += bc;
                             self.state = ParserState::ParseHeader
                         }
                         Err(err) => return Err(err),
@@ -89,6 +98,25 @@ impl RequestContext {
                 }
                 ParserState::ParseHeader => {
                     // parsing header(filed lines)
+                    match self.headers.parse(&self.buf[total_bytes_parsed..]) {
+                        Err(err) => return Err(err),
+                        Ok((bc, done)) => {
+                            total_bytes_parsed += bc;
+                            if done {
+                                // done parsing headers (got the CRLF end)
+                                if let Some(_) = self.headers.0.get("content-length") {
+                                    self.state = ParserState::ParseBody;
+                                } else {
+                                    self.state = ParserState::Done;
+                                }
+                                total_bytes_parsed += 2;
+                                break;
+                            } else {
+                                // need more data
+                                break;
+                            }
+                        }
+                    }
                 }
                 ParserState::ParseBody => {
                     break;
