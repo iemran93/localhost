@@ -24,7 +24,6 @@ pub enum ParserState {
     Done,
     ParseBody,
 }
-
 impl RequestContext {
     pub fn new(stream: TcpStream) -> Self {
         Self {
@@ -42,9 +41,22 @@ impl RequestContext {
             let mut tmp = [0u8; 4069];
             match self.stream.read(&mut tmp) {
                 Ok(0) => {
+                    // client close connection
                     //EOF
                     println!("EOF");
-                    return Ok(());
+                    if self.state == ParserState::Done {
+                        modify_interest(
+                            epoll_fd,
+                            self.stream.as_raw_fd(),
+                            listener_write_event(key),
+                        )?;
+                    } else {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "EOF before complete request",
+                        ));
+                    }
+                    break;
                 }
                 Ok(n) => {
                     if let Ok(data) = std::str::from_utf8(&tmp[..n]) {
@@ -52,11 +64,25 @@ impl RequestContext {
                     }
                     self.buf.extend_from_slice(&tmp[..n]);
                     match self.parse() {
-                        Ok(n) => n,
+                        Ok(_) => {}
                         Err(err) => {
                             println!("error while parse: {}", err);
                             return Err(io::Error::new(io::ErrorKind::InvalidData, err));
                         }
+                    }
+                    println!(
+                        "after parse: {:?}\n{:?}\n{:?}\n",
+                        self.state,
+                        self.headers,
+                        String::from_utf8_lossy(&self.body)
+                    );
+                    if self.state == ParserState::Done {
+                        modify_interest(
+                            epoll_fd,
+                            self.stream.as_raw_fd(),
+                            listener_write_event(key),
+                        )?;
+                        break;
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
@@ -65,14 +91,7 @@ impl RequestContext {
                 }
             };
         }
-        if self.state == ParserState::Done {
-            // write back
-            println!(
-                "Request line: {:?}\nHeaders: {:?}\nBody: {:?}\n",
-                self.request_line, self.headers, self.body
-            );
-            modify_interest(epoll_fd, self.stream.as_raw_fd(), listener_write_event(key))?;
-        } else {
+        if self.state != ParserState::Done {
             modify_interest(epoll_fd, self.stream.as_raw_fd(), listener_read_event(key))?;
         }
         Ok(())
@@ -108,9 +127,8 @@ impl RequestContext {
                                     self.state = ParserState::ParseBody;
                                 } else {
                                     self.state = ParserState::Done;
+                                    break;
                                 }
-                                total_bytes_parsed += 2;
-                                break;
                             } else {
                                 // need more data
                                 break;
@@ -119,11 +137,36 @@ impl RequestContext {
                     }
                 }
                 ParserState::ParseBody => {
-                    break;
+                    if let Some(cont_len_s) = self.headers.0.get("content-length") {
+                        let cont_len = match cont_len_s.parse::<usize>() {
+                            Ok(cont_len) => cont_len,
+                            Err(_) => return Err(format!("Invalid Content Length")),
+                        };
+                        if cont_len == 0 {
+                            self.state = ParserState::Done;
+                            break;
+                        }
+                        let remaining = std::cmp::min(
+                            cont_len - self.body.len(),
+                            self.buf[total_bytes_parsed..].len(),
+                        );
+                        self.body.extend_from_slice(
+                            &&self.buf[total_bytes_parsed..total_bytes_parsed + remaining],
+                        );
+                        if self.body.len() == cont_len {
+                            self.state = ParserState::Done;
+                        }
+                        total_bytes_parsed += remaining;
+                        break;
+                    } else {
+                        self.state = ParserState::Done;
+                        break;
+                    }
                 }
                 ParserState::Done => return Err("Trying to read data in done stata!".to_string()),
             }
         }
+        self.buf.drain(..total_bytes_parsed);
         Ok(total_bytes_parsed)
     }
 
