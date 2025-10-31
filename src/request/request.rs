@@ -1,3 +1,4 @@
+use super::body::*;
 use super::headers::*;
 use super::request_line::*;
 use crate::response::response::*;
@@ -23,6 +24,7 @@ pub enum ParserState {
     ParseHeader,
     Done,
     ParseBody,
+    parseChunkedBody,
 }
 impl RequestContext {
     pub fn new(stream: TcpStream) -> Self {
@@ -125,6 +127,10 @@ impl RequestContext {
                                 // done parsing headers (got the CRLF end)
                                 if let Some(_) = self.headers.0.get("content-length") {
                                     self.state = ParserState::ParseBody;
+                                } else if let Some(te) = self.headers.0.get("transfer-encoding") {
+                                    if te.trim() == "chunked" {
+                                        self.state = ParserState::parseChunkedBody;
+                                    }
                                 } else {
                                     self.state = ParserState::Done;
                                     break;
@@ -161,6 +167,30 @@ impl RequestContext {
                     } else {
                         self.state = ParserState::Done;
                         break;
+                    }
+                }
+                ParserState::parseChunkedBody => {
+                    // parse chunked body
+                    println!(
+                        "data to chunky {:?}",
+                        String::from_utf8_lossy(&self.buf[total_bytes_parsed..])
+                    );
+                    match parse_chunked_body(&self.buf[total_bytes_parsed..]) {
+                        Ok((bc, body, done)) => {
+                            println!(
+                                "\n body from parsing chunk {:?}",
+                                String::from_utf8_lossy(&body)
+                            );
+                            self.body.extend_from_slice(&body);
+                            total_bytes_parsed += bc;
+                            if done {
+                                self.state = ParserState::Done;
+                                break;
+                            } else {
+                                break;
+                            }
+                        }
+                        Err(err) => return Err(err),
                     }
                 }
                 ParserState::Done => return Err("Trying to read data in done stata!".to_string()),

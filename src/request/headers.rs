@@ -48,7 +48,7 @@ impl Headers {
         if !is_valid_header_name(&key) {
             return Err(format!("Invalid header name: {}", key));
         }
-        let value = value.to_string().to_lowercase();
+        let value = value.to_string();
 
         match self.0.get_mut(&key) {
             Some(existing) => existing.push_str(&format!(", {}", value)),
