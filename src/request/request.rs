@@ -1,6 +1,7 @@
 use super::body::*;
 use super::headers::*;
 use super::request_line::*;
+use crate::config::config::ServerConfig;
 use crate::response::response::*;
 use crate::sys::sys_helper::*;
 use std::io;
@@ -16,6 +17,7 @@ pub struct RequestContext {
     pub request_line: RequestLine,
     pub headers: Headers,
     pub body: Vec<u8>,
+    pub server_config: Option<ServerConfig>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -35,6 +37,7 @@ impl RequestContext {
             request_line: RequestLine::new(),
             headers: Headers::new(),
             body: vec![],
+            server_config: None,
         }
     }
 
@@ -94,6 +97,16 @@ impl RequestContext {
             };
         }
         if self.state != ParserState::Done {
+            let server_cfg = self.server_config.as_ref().unwrap();
+            let host = self.headers.0.get("host").unwrap_or(&"".to_string());
+
+            // match server name
+            if !server_cfg.server_name.is_empty() && !server_cfg.server_name.contains(host) {
+                // 421 or 404 response
+            }
+
+            // match location by path
+            let location = find_location(&server_cfg.locations, &self.request_line.target);
             modify_interest(epoll_fd, self.stream.as_raw_fd(), listener_read_event(key))?;
         }
         Ok(())

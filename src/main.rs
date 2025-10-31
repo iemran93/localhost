@@ -1,93 +1,88 @@
+// main.rs
+mod config;
 mod request;
 mod response;
+mod server;
 mod sys;
 
-use request::request::*;
+use config::config::Config;
+use request::request::RequestContext;
+use server::server_context::ServerContext;
 use std::collections::HashMap;
 use std::io;
 use std::net::TcpListener;
-use std::os::unix::io::AsRawFd;
+use std::os::fd::AsRawFd;
 use sys::sys_helper::*;
 
+const EPOLL_EVENT_INIT: libc::epoll_event = libc::epoll_event { events: 0, u64: 0 };
 fn main() -> io::Result<()> {
+    let config = Config::from_file("config.conf")
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+
+    let epoll_fd = epoll_create()?;
+    let mut server_contexts: HashMap<u64, ServerContext> = HashMap::new();
     let mut request_contexts: HashMap<u64, RequestContext> = HashMap::new();
-    let mut events: Vec<libc::epoll_event> = Vec::with_capacity(1024);
-    let mut key = 100;
+    let mut next_key = 100;
 
-    // Multiple listeners
-    let listeners = vec![
-        TcpListener::bind("127.0.0.1:8000")?,
-        TcpListener::bind("127.0.0.1:3000")?,
-    ];
-
-    let epoll_fd = epoll_create().expect("can create epoll queue");
-
-    // Register all listeners with unique keys
-    let mut listener_keys = Vec::new();
-    for listener in &listeners {
+    // Start one listener per server block
+    for server_cfg in config.servers {
+        let listener = TcpListener::bind(&server_cfg.listen)?;
         listener.set_nonblocking(true)?;
         let fd = listener.as_raw_fd();
+        let key = next_key;
+        next_key += 1;
+
         add_interest(epoll_fd, fd, listener_read_event(key))?;
-        listener_keys.push((key, fd));
-        key += 1;
+        server_contexts.insert(
+            key,
+            ServerContext {
+                config: server_cfg,
+                listener,
+            },
+        );
     }
 
+    // let mut events = vec![unsafe { std::mem::zeroed() }; 1024];
+    let mut events = vec![EPOLL_EVENT_INIT; 1024];
+
     loop {
-        println!("requests in flight: {}", request_contexts.len());
-        events.clear();
-        let res = match syscall!(epoll_wait(
+        let n = syscall!(epoll_wait(
             epoll_fd,
             events.as_mut_ptr() as *mut libc::epoll_event,
             1024,
-            1000 as libc::c_int,
-        )) {
-            Ok(v) => v,
-            Err(e) => panic!("error during epoll wait: {}", e),
-        };
+            1000
+        ))? as usize;
 
-        unsafe { events.set_len(res as usize) };
+        for i in 0..n {
+            let ev = events[i];
+            let key = ev.u64;
 
-        for ev in &events {
-            let current_key = ev.u64;
+            if server_contexts.contains_key(&key) {
+                // Accept new connection
+                let server_ctx = server_contexts.get(&key).unwrap();
+                if let Ok((stream, addr)) = server_ctx.listener.accept() {
+                    stream.set_nonblocking(true)?;
+                    let client_key = next_key;
+                    next_key += 1;
+                    let fd = stream.as_raw_fd();
+                    add_interest(epoll_fd, fd, listener_read_event(client_key))?;
 
-            // Check if this is a listener (keys 100, 101)
-            if let Some((_, listener_fd)) = listener_keys.iter().find(|&&(k, _)| k == current_key) {
-                let listener = listeners
-                    .iter()
-                    .find(|l| l.as_raw_fd() == *listener_fd)
-                    .unwrap();
-                match listener.accept() {
-                    Ok((stream, addr)) => {
-                        stream.set_nonblocking(true)?;
-                        println!("new client: {}", addr);
-                        key += 1;
-                        add_interest(epoll_fd, stream.as_raw_fd(), listener_read_event(key))?;
-                        request_contexts.insert(key, RequestContext::new(stream));
-                    }
-                    Err(e) => eprintln!("couldn't accept: {}", e),
-                };
-                modify_interest(epoll_fd, *listener_fd, listener_read_event(current_key))?;
-            }
-            // Client handling (keys >= 102)
-            else {
-                let mut to_delete = None;
-                if let Some(context) = request_contexts.get_mut(&current_key) {
-                    let events: u32 = ev.events;
-                    match events {
-                        // data ready to read
-                        v if v as i32 & libc::EPOLLIN == libc::EPOLLIN => {
-                            context.read_cb(current_key, epoll_fd)?;
-                        }
-                        // socket ready to write
-                        v if v as i32 & libc::EPOLLOUT == libc::EPOLLOUT => {
-                            println!("write to {}", current_key);
-                            context.write_cb(current_key, epoll_fd)?;
-                            to_delete = Some(current_key);
-                        }
-                        v => println!("unexpected events: {}", v),
-                    };
+                    let mut req_ctx = RequestContext::new(stream);
+                    req_ctx.server_config = Some(server_ctx.config.clone());
+                    request_contexts.insert(client_key, req_ctx);
+                    println!("new client: {} → key {}", addr, client_key);
                 }
-                if let Some(key) = to_delete {
+            } else if let Some(req_ctx) = request_contexts.get_mut(&key) {
+                // Client event
+                if ev.events & libc::EPOLLIN as u32 != 0 {
+                    if let Err(e) = req_ctx.read_cb(key, epoll_fd) {
+                        eprintln!("read error: {}", e);
+                        request_contexts.remove(&key);
+                    }
+                } else if ev.events & libc::EPOLLOUT as u32 != 0 {
+                    if let Err(e) = req_ctx.write_cb(key, epoll_fd) {
+                        eprintln!("write error: {}", e);
+                    }
                     request_contexts.remove(&key);
                 }
             }
