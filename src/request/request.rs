@@ -3,6 +3,7 @@ use super::headers::*;
 use super::request_line::*;
 use crate::config::config::ServerConfig;
 use crate::response::response::*;
+use crate::router::router::*;
 use crate::sys::sys_helper::*;
 use std::io;
 use std::io::prelude::*;
@@ -98,7 +99,8 @@ impl RequestContext {
         }
         if self.state != ParserState::Done {
             let server_cfg = self.server_config.as_ref().unwrap();
-            let host = self.headers.0.get("host").unwrap_or(&"".to_string());
+            let def_host = "".to_string();
+            let host = self.headers.0.get("host").unwrap_or(&def_host);
 
             // match server name
             if !server_cfg.server_name.is_empty() && !server_cfg.server_name.contains(host) {
