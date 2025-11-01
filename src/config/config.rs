@@ -42,7 +42,7 @@ impl Config {
                 continue;
             }
 
-            if line.starts_with("server {") {
+            if line.trim() == "server {" {
                 if current_server.is_some() {
                     return Err(format!("Line {}: Nested server block", line_num + 1));
                 }
@@ -80,7 +80,8 @@ impl Config {
                 if current_location.is_some() {
                     return Err(format!("Line {}: Nested location block", line_num + 1));
                 }
-                let path = line["location ".len()..].trim().to_string();
+                let rest = line["location ".len()..].trim();
+                let path = rest.split_whitespace().next().unwrap_or(rest).to_string();
                 current_location = Some(Location {
                     path,
                     root: "".to_string(),

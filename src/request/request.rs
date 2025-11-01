@@ -2,13 +2,13 @@ use super::body::*;
 use super::headers::*;
 use super::request_line::*;
 use crate::config::config::ServerConfig;
-use crate::response::response::*;
 use crate::router::router::*;
 use crate::sys::sys_helper::*;
 use std::io;
 use std::io::prelude::*;
 use std::net::TcpStream;
 use std::os::fd::{AsRawFd, RawFd};
+use std::path::Path;
 
 #[derive(Debug)]
 pub struct RequestContext {
@@ -43,13 +43,12 @@ impl RequestContext {
     }
 
     pub fn read_cb(&mut self, key: u64, epoll_fd: RawFd) -> io::Result<()> {
-        while self.state != ParserState::Done {
-            let mut tmp = [0u8; 4069];
+        loop {
+            let mut tmp = [0u8; 4096];
             match self.stream.read(&mut tmp) {
                 Ok(0) => {
-                    // client close connection
-                    //EOF
-                    println!("EOF");
+                    // EOF
+                    println!("EOF received");
                     if self.state == ParserState::Done {
                         modify_interest(
                             epoll_fd,
@@ -64,25 +63,22 @@ impl RequestContext {
                     }
                     break;
                 }
+
                 Ok(n) => {
                     if let Ok(data) = std::str::from_utf8(&tmp[..n]) {
                         println!("reading: {}", data);
                     }
                     self.buf.extend_from_slice(&tmp[..n]);
+
                     match self.parse() {
                         Ok(_) => {}
                         Err(err) => {
-                            println!("error while parse: {}", err);
+                            println!("Parse error: {}", err);
                             return Err(io::Error::new(io::ErrorKind::InvalidData, err));
                         }
                     }
-                    println!(
-                        "after parse: {:?}\n{:?}\n{:?}\n",
-                        self.state,
-                        self.headers,
-                        String::from_utf8_lossy(&self.body)
-                    );
                     if self.state == ParserState::Done {
+                        println!("Parsing DONE → switch to EPOLLOUT");
                         modify_interest(
                             epoll_fd,
                             self.stream.as_raw_fd(),
@@ -91,26 +87,20 @@ impl RequestContext {
                         break;
                     }
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(e) => {
-                    return Err(e);
+
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    break;
                 }
-            };
-        }
-        if self.state != ParserState::Done {
-            let server_cfg = self.server_config.as_ref().unwrap();
-            let def_host = "".to_string();
-            let host = self.headers.0.get("host").unwrap_or(&def_host);
 
-            // match server name
-            if !server_cfg.server_name.is_empty() && !server_cfg.server_name.contains(host) {
-                // 421 or 404 response
+                Err(e) => return Err(e),
             }
-
-            // match location by path
-            let location = find_location(&server_cfg.locations, &self.request_line.target);
-            modify_interest(epoll_fd, self.stream.as_raw_fd(), listener_read_event(key))?;
         }
+
+        if self.state != ParserState::Done {
+            modify_interest(epoll_fd, self.stream.as_raw_fd(), listener_write_event(key))?;
+            return Ok(());
+        }
+
         Ok(())
     }
 
@@ -216,15 +206,114 @@ impl RequestContext {
     }
 
     pub fn write_cb(&mut self, key: u64, epoll_fd: RawFd) -> io::Result<()> {
-        println!("write_cb to {}", key);
-        match self.stream.write(HTTP_RESP) {
-            Ok(_) => println!("answered from request {}", key),
-            Err(e) => eprintln!("could not answer to request {}, {}", key, e),
-        };
+        let server_cfg = self.server_config.as_ref().unwrap().clone();
+
+        let def_hot = "".to_string();
+        let host = self.headers.0.get("host").unwrap_or(&def_hot);
+        let path = &self.request_line.target;
+
+        println!("write_cb() triggered!");
+        println!("Requested path: {}", path);
+        println!("Host: {}", host);
+        println!("Path: {}", path);
+        println!("Server root: {}", server_cfg.root);
+
+        match find_route(&server_cfg, host, path) {
+            RouteAction::ServeFile(p) => self.serve_file(&p)?,
+            RouteAction::Autoindex(d) => self.serve_autoindex(&d)?,
+            RouteAction::Cgi(s, b) => self.run_cgi(&s, &b, &server_cfg)?,
+            RouteAction::Redirect(t) => self.send_redirect(&t)?,
+            RouteAction::Error(code) => self.send_error(code, &server_cfg)?, // &server_cfg
+        }
+
         self.stream.shutdown(std::net::Shutdown::Both)?;
-        let fd = self.stream.as_raw_fd();
-        remove_interest(epoll_fd, fd)?;
-        // close(fd);
+        remove_interest(epoll_fd, self.stream.as_raw_fd())?;
         Ok(())
+    }
+
+    fn serve_file(&mut self, path: &Path) -> io::Result<()> {
+        println!("serve file");
+        let mut file = std::fs::File::open(path)?;
+        let mut contents = Vec::new();
+        file.read_to_end(&mut contents)?;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+            contents.len()
+        );
+        self.stream.write_all(resp.as_bytes())?;
+        self.stream.write_all(&contents)?;
+        Ok(())
+    }
+
+    fn serve_autoindex(&mut self, dir: &Path) -> io::Result<()> {
+        println!("serve autoindex");
+        let mut entries = std::fs::read_dir(dir)?
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect::<Vec<_>>();
+        entries.sort();
+
+        let mut html = "<html><body><ul>".to_string();
+        for entry in entries {
+            html.push_str(&format!("<li><a href=\"{}\">{}</a></li>", entry, entry));
+        }
+        html.push_str("</ul></body></html>");
+
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{}",
+            html.len(),
+            html
+        );
+        self.stream.write_all(resp.as_bytes())?;
+        Ok(())
+    }
+
+    fn send_redirect(&mut self, target: &str) -> io::Result<()> {
+        println!("redirect");
+        let resp = format!(
+            "HTTP/1.1 301 Moved Permanently\r\nLocation: {}\r\n\r\n",
+            target
+        );
+        self.stream.write_all(resp.as_bytes())?;
+        Ok(())
+    }
+
+    fn send_error(&mut self, code: u16, cfg: &ServerConfig) -> io::Result<()> {
+        println!("send error {:?}", code);
+        let (status, default_msg) = match code {
+            404 => ("Not Found", "File not found"),
+            403 => ("Forbidden", "Access denied"),
+            405 => ("Method Not Allowed", "Method not allowed"),
+            413 => ("Payload Too Large", "Upload too big"),
+            500 => ("Internal Server Error", "Server error"),
+            _ => ("Error", "Unknown error"),
+        };
+
+        let body = if let Some(page) = cfg.error_pages.get(&code) {
+            std::fs::read_to_string(page).unwrap_or(default_msg.to_string())
+        } else {
+            default_msg.to_string()
+        };
+
+        let resp = format!(
+            "HTTP/1.1 {} {}\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{}",
+            code,
+            status,
+            body.len(),
+            body
+        );
+        self.stream.write_all(resp.as_bytes())?;
+        Ok(())
+    }
+
+    fn run_cgi(
+        &mut self,
+        script: &Path,
+        cgi_bin: &str,
+        server_cfg: &ServerConfig,
+    ) -> io::Result<()> {
+        println!("run cgi");
+        // fork + execute
+        self.send_error(501, server_cfg)
     }
 }

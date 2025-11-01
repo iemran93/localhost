@@ -19,6 +19,7 @@ const EPOLL_EVENT_INIT: libc::epoll_event = libc::epoll_event { events: 0, u64: 
 fn main() -> io::Result<()> {
     let config = Config::from_file("config.conf")
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    println!("config loaded: {:?}", config);
 
     let epoll_fd = epoll_create()?;
     let mut server_contexts: HashMap<u64, ServerContext> = HashMap::new();
