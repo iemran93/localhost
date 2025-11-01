@@ -1,4 +1,3 @@
-// main.rs
 mod config;
 mod request;
 mod response;
@@ -26,7 +25,6 @@ fn main() -> io::Result<()> {
     let mut request_contexts: HashMap<u64, RequestContext> = HashMap::new();
     let mut next_key = 100;
 
-    // Start one listener per server block
     for server_cfg in config.servers {
         let listener = TcpListener::bind(&server_cfg.listen)?;
         listener.set_nonblocking(true)?;
@@ -44,7 +42,6 @@ fn main() -> io::Result<()> {
         );
     }
 
-    // let mut events = vec![unsafe { std::mem::zeroed() }; 1024];
     let mut events = vec![EPOLL_EVENT_INIT; 1024];
 
     loop {
@@ -60,22 +57,35 @@ fn main() -> io::Result<()> {
             let key = ev.u64;
 
             if server_contexts.contains_key(&key) {
-                // Accept new connection
                 let server_ctx = server_contexts.get(&key).unwrap();
-                if let Ok((stream, addr)) = server_ctx.listener.accept() {
-                    stream.set_nonblocking(true)?;
-                    let client_key = next_key;
-                    next_key += 1;
-                    let fd = stream.as_raw_fd();
-                    add_interest(epoll_fd, fd, listener_read_event(client_key))?;
+                loop {
+                    match server_ctx.listener.accept() {
+                        Ok((stream, addr)) => {
+                            stream.set_nonblocking(true)?;
+                            let client_key = next_key;
+                            next_key += 1;
+                            let fd = stream.as_raw_fd();
+                            add_interest(epoll_fd, fd, listener_read_event(client_key))?;
 
-                    let mut req_ctx = RequestContext::new(stream);
-                    req_ctx.server_config = Some(server_ctx.config.clone());
-                    request_contexts.insert(client_key, req_ctx);
-                    println!("new client: {} → key {}", addr, client_key);
+                            let mut req_ctx = RequestContext::new(stream);
+                            req_ctx.server_config = Some(server_ctx.config.clone());
+                            request_contexts.insert(client_key, req_ctx);
+                            println!("new client: {} → key {}", addr, client_key);
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(e) => {
+                            eprintln!("accept error: {}", e);
+                            break;
+                        }
+                    }
                 }
+
+                modify_interest(
+                    epoll_fd,
+                    server_ctx.listener.as_raw_fd(),
+                    listener_read_event(key),
+                )?;
             } else if let Some(req_ctx) = request_contexts.get_mut(&key) {
-                // Client event
                 if ev.events & libc::EPOLLIN as u32 != 0 {
                     if let Err(e) = req_ctx.read_cb(key, epoll_fd) {
                         eprintln!("read error: {}", e);

@@ -47,7 +47,6 @@ impl RequestContext {
             let mut tmp = [0u8; 4096];
             match self.stream.read(&mut tmp) {
                 Ok(0) => {
-                    // EOF
                     println!("EOF received");
                     if self.state == ParserState::Done {
                         modify_interest(
@@ -97,7 +96,7 @@ impl RequestContext {
         }
 
         if self.state != ParserState::Done {
-            modify_interest(epoll_fd, self.stream.as_raw_fd(), listener_write_event(key))?;
+            modify_interest(epoll_fd, self.stream.as_raw_fd(), listener_read_event(key))?;
             return Ok(());
         }
 
@@ -109,11 +108,9 @@ impl RequestContext {
         loop {
             match self.state {
                 ParserState::Init => {
-                    // parsing request line
                     match self.request_line.parse(&self.buf[total_bytes_parsed..]) {
                         Ok(bc) => {
                             if bc == 0 {
-                                // need more data
                                 break;
                             }
                             total_bytes_parsed += bc;
@@ -123,13 +120,11 @@ impl RequestContext {
                     }
                 }
                 ParserState::ParseHeader => {
-                    // parsing header(filed lines)
                     match self.headers.parse(&self.buf[total_bytes_parsed..]) {
                         Err(err) => return Err(err),
                         Ok((bc, done)) => {
                             total_bytes_parsed += bc;
                             if done {
-                                // done parsing headers (got the CRLF end)
                                 if let Some(_) = self.headers.0.get("content-length") {
                                     self.state = ParserState::ParseBody;
                                 } else if let Some(te) = self.headers.0.get("transfer-encoding") {
@@ -141,7 +136,6 @@ impl RequestContext {
                                     break;
                                 }
                             } else {
-                                // need more data
                                 break;
                             }
                         }
@@ -153,29 +147,25 @@ impl RequestContext {
                             Ok(cont_len) => cont_len,
                             Err(_) => return Err(format!("Invalid Content Length")),
                         };
-                        if cont_len == 0 {
-                            self.state = ParserState::Done;
-                            break;
-                        }
-                        let remaining = std::cmp::min(
-                            cont_len - self.body.len(),
-                            self.buf[total_bytes_parsed..].len(),
-                        );
+                        let remaining = self.buf.len() - total_bytes_parsed;
+                        let to_read = cont_len - self.body.len();
+                        let read = remaining.min(to_read);
                         self.body.extend_from_slice(
-                            &&self.buf[total_bytes_parsed..total_bytes_parsed + remaining],
+                            &self.buf[total_bytes_parsed..total_bytes_parsed + read],
                         );
                         if self.body.len() == cont_len {
                             self.state = ParserState::Done;
                         }
-                        total_bytes_parsed += remaining;
-                        break;
+                        total_bytes_parsed += read;
+                        if self.state != ParserState::Done {
+                            break;
+                        }
                     } else {
                         self.state = ParserState::Done;
                         break;
                     }
                 }
                 ParserState::parseChunkedBody => {
-                    // parse chunked body
                     println!(
                         "data to chunky {:?}",
                         String::from_utf8_lossy(&self.buf[total_bytes_parsed..])
@@ -198,7 +188,7 @@ impl RequestContext {
                         Err(err) => return Err(err),
                     }
                 }
-                ParserState::Done => return Err("Trying to read data in done stata!".to_string()),
+                ParserState::Done => return Err("Trying to read data in done state!".to_string()),
             }
         }
         self.buf.drain(..total_bytes_parsed);
@@ -219,11 +209,11 @@ impl RequestContext {
         println!("Server root: {}", server_cfg.root);
 
         match find_route(&server_cfg, host, path) {
-            RouteAction::ServeFile(p) => self.serve_file(&p)?,
-            RouteAction::Autoindex(d) => self.serve_autoindex(&d)?,
+            RouteAction::ServeFile(p) => self.serve_file(&p, &server_cfg)?,
+            RouteAction::Autoindex(d) => self.serve_autoindex(&d, &server_cfg)?,
             RouteAction::Cgi(s, b) => self.run_cgi(&s, &b, &server_cfg)?,
             RouteAction::Redirect(t) => self.send_redirect(&t)?,
-            RouteAction::Error(code) => self.send_error(code, &server_cfg)?, // &server_cfg
+            RouteAction::Error(code) => self.send_error(code, &server_cfg)?,
         }
 
         self.stream.shutdown(std::net::Shutdown::Both)?;
@@ -231,9 +221,12 @@ impl RequestContext {
         Ok(())
     }
 
-    fn serve_file(&mut self, path: &Path) -> io::Result<()> {
+    fn serve_file(&mut self, path: &Path, cfg: &ServerConfig) -> io::Result<()> {
         println!("serve file");
-        let mut file = std::fs::File::open(path)?;
+        let mut file = match std::fs::File::open(path) {
+            Ok(f) => f,
+            Err(_) => return self.send_error(404, cfg),
+        };
         let mut contents = Vec::new();
         file.read_to_end(&mut contents)?;
         let resp = format!(
@@ -245,16 +238,20 @@ impl RequestContext {
         Ok(())
     }
 
-    fn serve_autoindex(&mut self, dir: &Path) -> io::Result<()> {
+    fn serve_autoindex(&mut self, dir: &Path, cfg: &ServerConfig) -> io::Result<()> {
         println!("serve autoindex");
-        let mut entries = std::fs::read_dir(dir)?
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(_) => return self.send_error(404, cfg),
+        };
+        let mut entries_vec = entries
             .filter_map(|e| e.ok())
             .map(|e| e.file_name().to_string_lossy().to_string())
             .collect::<Vec<_>>();
-        entries.sort();
+        entries_vec.sort();
 
         let mut html = "<html><body><ul>".to_string();
-        for entry in entries {
+        for entry in entries_vec {
             html.push_str(&format!("<li><a href=\"{}\">{}</a></li>", entry, entry));
         }
         html.push_str("</ul></body></html>");
@@ -313,7 +310,7 @@ impl RequestContext {
         server_cfg: &ServerConfig,
     ) -> io::Result<()> {
         println!("run cgi");
-        // fork + execute
+
         self.send_error(501, server_cfg)
     }
 }
