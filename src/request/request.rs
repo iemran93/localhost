@@ -4,11 +4,13 @@ use super::request_line::*;
 use crate::config::config::ServerConfig;
 use crate::router::router::*;
 use crate::sys::sys_helper::*;
+use std::fs;
 use std::io;
 use std::io::prelude::*;
 use std::net::TcpStream;
 use std::os::fd::{AsRawFd, RawFd};
 use std::path::Path;
+use std::path::PathBuf;
 
 #[derive(Debug)]
 pub struct RequestContext {
@@ -155,6 +157,7 @@ impl RequestContext {
                         );
                         if self.body.len() == cont_len {
                             self.state = ParserState::Done;
+                            break;
                         }
                         total_bytes_parsed += read;
                         if self.state != ParserState::Done {
@@ -198,26 +201,72 @@ impl RequestContext {
     pub fn write_cb(&mut self, key: u64, epoll_fd: RawFd) -> io::Result<()> {
         let server_cfg = self.server_config.as_ref().unwrap().clone();
 
-        let def_hot = "".to_string();
-        let host = self.headers.0.get("host").unwrap_or(&def_hot);
+        let def_host = "".to_string();
+        let host = self.headers.0.get("host").unwrap_or(&def_host);
         let path = &self.request_line.target;
+        let method = &self.request_line.method;
 
         println!("write_cb() triggered!");
         println!("Requested path: {}", path);
         println!("Host: {}", host);
         println!("Path: {}", path);
+        println!("Method: {}", method);
         println!("Server root: {}", server_cfg.root);
 
-        match find_route(&server_cfg, host, path) {
-            RouteAction::ServeFile(p) => self.serve_file(&p, &server_cfg)?,
-            RouteAction::Autoindex(d) => self.serve_autoindex(&d, &server_cfg)?,
-            RouteAction::Cgi(s, b) => self.run_cgi(&s, &b, &server_cfg)?,
-            RouteAction::Redirect(t) => self.send_redirect(&t)?,
-            RouteAction::Error(code) => self.send_error(code, &server_cfg)?,
-        }
+        let action = find_route(&server_cfg, host, path, method);
+        let path_owned = path.to_string();
 
+        if method == "POST" {
+            self.serve_post(&path_owned, &server_cfg)?
+        } else if method == "DELETE" {
+            self.serve_delete(&path_owned, &server_cfg)?
+        } else {
+            match action {
+                RouteAction::ServeFile(p) if method == "GET" => self.serve_file(&p, &server_cfg)?,
+                RouteAction::Autoindex(d) if method == "GET" => {
+                    self.serve_autoindex(&d, &server_cfg)?
+                }
+                RouteAction::Cgi(s, b) => self.run_cgi(&s, &b, &server_cfg)?,
+                RouteAction::Redirect(t) => self.send_redirect(&t)?,
+                RouteAction::Error(code) => self.send_error(code, &server_cfg)?,
+                _ => self.send_error(405, &server_cfg)?,
+            }
+        }
         self.stream.shutdown(std::net::Shutdown::Both)?;
         remove_interest(epoll_fd, self.stream.as_raw_fd())?;
+        Ok(())
+    }
+
+    fn serve_post(&mut self, path: &str, cfg: &ServerConfig) -> io::Result<()> {
+        let body_len = self.body.len();
+        println!("serve POST");
+        if body_len > cfg.client_max_body_size {
+            return self.send_error(413, cfg);
+        }
+        let upload_dir = PathBuf::from("./uploads");
+        fs::create_dir_all(&upload_dir)?;
+        let filename = Path::new(path)
+            .file_name()
+            .unwrap_or(std::ffi::OsStr::new("upload.bin"))
+            .to_string_lossy()
+            .to_string();
+        let upload_path = upload_dir.join(filename);
+        fs::write(&upload_path, &self.body)?;
+        let resp = b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n";
+        self.stream.write_all(resp)?;
+        Ok(())
+    }
+
+    fn serve_delete(&mut self, path: &str, cfg: &ServerConfig) -> io::Result<()> {
+        println!("serve DELETE");
+        let full_path = PathBuf::from(&cfg.root).join(path.strip_prefix('/').unwrap_or(path));
+        if full_path.exists() && full_path.is_file() {
+            fs::remove_file(&full_path)?;
+            let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+            self.stream.write_all(resp)?;
+        } else {
+            return self.send_error(404, cfg);
+        }
         Ok(())
     }
 

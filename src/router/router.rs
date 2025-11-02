@@ -10,7 +10,7 @@ pub enum RouteAction {
     Error(u16),           // 404, 403, etc.
 }
 
-pub fn find_route(server_cfg: &ServerConfig, host: &str, path: &str) -> RouteAction {
+pub fn find_route(server_cfg: &ServerConfig, host: &str, path: &str, method: &str) -> RouteAction {
     println!("Server config: {:?}", server_cfg);
     // 1. Match server_name
     if !server_cfg.server_name.is_empty() && !server_cfg.server_name.contains(&host.to_string()) {
@@ -24,8 +24,11 @@ pub fn find_route(server_cfg: &ServerConfig, host: &str, path: &str) -> RouteAct
     };
 
     // 3. Check method
-    let method = "GET"; // TODO: from request_line.method
-    if !location.methods.contains(&method.to_uppercase()) {
+    if !location
+        .methods
+        .iter()
+        .any(|m| m.to_uppercase() == method.to_uppercase())
+    {
         return RouteAction::Error(405);
     }
 
