@@ -50,7 +50,7 @@ pub fn find_route(server_cfg: &ServerConfig, host: &str, path: &str, method: &st
 
     // 6. Handle CGI
     if let Some(cgi_bin) = &location.cgi {
-        if path.ends_with(".php") || path.contains(".php/") {
+        if path.ends_with(".py") || path.contains(".py/") {
             return RouteAction::Cgi(full_path, cgi_bin.clone());
         }
     }

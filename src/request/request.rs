@@ -13,6 +13,7 @@ use std::net::TcpStream;
 use std::os::fd::{AsRawFd, RawFd};
 use std::path::Path;
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 
 #[derive(Debug)]
 pub struct RequestContext {
@@ -251,22 +252,28 @@ impl RequestContext {
         let action = find_route(&server_cfg, host, path, method);
         let path_owned = path.to_string();
 
-        if method == "POST" {
-            self.serve_post(&path_owned, &server_cfg, &set_cookie)?
-        } else if method == "DELETE" {
-            self.serve_delete(&path_owned, &server_cfg, &set_cookie)?
-        } else {
-            match action {
-                RouteAction::ServeFile(p) if method == "GET" => {
-                    self.serve_file(&p, &server_cfg, &set_cookie)?
+        match action {
+            RouteAction::Cgi(s, b) => self.run_cgi(&s, &b, &server_cfg, &set_cookie)?,
+            _ => {
+                if method == "POST" {
+                    self.serve_post(&path_owned, &server_cfg, &set_cookie)?
+                } else if method == "DELETE" {
+                    self.serve_delete(&path_owned, &server_cfg, &set_cookie)?
+                } else {
+                    match action {
+                        RouteAction::ServeFile(p) if method == "GET" => {
+                            self.serve_file(&p, &server_cfg, &set_cookie)?
+                        }
+                        RouteAction::Autoindex(d) if method == "GET" => {
+                            self.serve_autoindex(&d, &server_cfg, &set_cookie)?
+                        }
+                        RouteAction::Redirect(t) => self.send_redirect(&t, &set_cookie)?,
+                        RouteAction::Error(code) => {
+                            self.send_error(code, &server_cfg, &set_cookie)?
+                        }
+                        _ => self.send_error(405, &server_cfg, &set_cookie)?,
+                    }
                 }
-                RouteAction::Autoindex(d) if method == "GET" => {
-                    self.serve_autoindex(&d, &server_cfg, &set_cookie)?
-                }
-                RouteAction::Cgi(s, b) => self.run_cgi(&s, &b, &server_cfg, &set_cookie)?,
-                RouteAction::Redirect(t) => self.send_redirect(&t, &set_cookie)?,
-                RouteAction::Error(code) => self.send_error(code, &server_cfg, &set_cookie)?,
-                _ => self.send_error(405, &server_cfg, &set_cookie)?,
             }
         }
         self.stream.shutdown(std::net::Shutdown::Both)?;
@@ -417,11 +424,60 @@ impl RequestContext {
         &mut self,
         script: &Path,
         cgi_bin: &str,
-        server_cfg: &ServerConfig,
+        cfg: &ServerConfig,
         set_cookie: &str,
     ) -> io::Result<()> {
         println!("run cgi");
+        let mut child = Command::new(cgi_bin)
+            .arg(script.to_str().unwrap())
+            .env("REQUEST_METHOD", &self.request_line.method)
+            .env("PATH_INFO", &self.request_line.target)
+            .env("CONTENT_LENGTH", self.body.len().to_string())
+            .env(
+                "HTTP_HOST",
+                self.headers.0.get("host").unwrap_or(&"".to_string()),
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
 
-        self.send_error(501, server_cfg, &set_cookie)
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(&self.body)?;
+        }
+
+        let output = child.wait_with_output()?;
+        if !output.status.success() {
+            return self.send_error(500, cfg, set_cookie);
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+
+        let mut headers = "";
+        let mut body = "";
+        let separator = if stdout.contains("\r\n\r\n") {
+            "\r\n\r\n"
+        } else {
+            "\n\n"
+        };
+        if let Some(split) = stdout.find(&separator) {
+            let sep_len = separator.len();
+            headers = &stdout[..split];
+            body = &stdout[split + sep_len..];
+        } else {
+            return self.send_error(500, cfg, set_cookie);
+        };
+
+        let mut resp = "HTTP/1.1 200 OK\r\n".to_string();
+        resp.push_str(headers);
+        resp.push_str("\r\nContent-Length: ");
+        resp.push_str(&body.len().to_string());
+        if !set_cookie.is_empty() {
+            resp.push_str("\r\n");
+            resp.push_str(set_cookie);
+        }
+        resp.push_str("\r\n\r\n");
+        self.stream.write_all(resp.as_bytes())?;
+        self.stream.write_all(body.as_bytes())?;
+        Ok(())
     }
 }
