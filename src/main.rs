@@ -1,18 +1,25 @@
 mod config;
 mod request;
-mod response;
 mod router;
 mod server;
+mod session;
 mod sys;
 
 use config::config::Config;
+use lazy_static::lazy_static;
 use request::request::RequestContext;
 use server::server_context::ServerContext;
 use std::collections::HashMap;
 use std::io;
 use std::net::TcpListener;
 use std::os::fd::AsRawFd;
+use std::sync::Mutex;
 use sys::sys_helper::*;
+
+lazy_static! {
+    pub static ref SESSIONS: Mutex<HashMap<String, HashMap<String, String>>> =
+        Mutex::new(HashMap::new());
+}
 
 const EPOLL_EVENT_INIT: libc::epoll_event = libc::epoll_event { events: 0, u64: 0 };
 fn main() -> io::Result<()> {

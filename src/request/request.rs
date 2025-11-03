@@ -3,7 +3,9 @@ use super::headers::*;
 use super::request_line::*;
 use crate::config::config::ServerConfig;
 use crate::router::router::*;
+use crate::session::session::*;
 use crate::sys::sys_helper::*;
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::io::prelude::*;
@@ -21,6 +23,7 @@ pub struct RequestContext {
     pub headers: Headers,
     pub body: Vec<u8>,
     pub server_config: Option<ServerConfig>,
+    pub cookies: HashMap<String, String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -41,6 +44,7 @@ impl RequestContext {
             headers: Headers::new(),
             body: vec![],
             server_config: None,
+            cookies: HashMap::new(),
         }
     }
 
@@ -127,6 +131,16 @@ impl RequestContext {
                         Ok((bc, done)) => {
                             total_bytes_parsed += bc;
                             if done {
+                                // check and set cookies
+                                if let Some(cookie_str) = self.headers.0.get("cookie") {
+                                    self.cookies = cookie_str
+                                        .split(';')
+                                        .map(|s| s.trim().splitn(2, '=').collect::<Vec<_>>())
+                                        .filter(|p| p.len() == 2)
+                                        .map(|p| (p[0].to_string(), p[1].to_string()))
+                                        .collect();
+                                }
+                                // check content length
                                 if let Some(_) = self.headers.0.get("content-length") {
                                     self.state = ParserState::ParseBody;
                                 } else if let Some(te) = self.headers.0.get("transfer-encoding") {
@@ -213,23 +227,46 @@ impl RequestContext {
         println!("Method: {}", method);
         println!("Server root: {}", server_cfg.root);
 
+        // session logic
+        let session_id = if let Some(cookie) = self.cookies.get("session_id") {
+            cookie.clone()
+        } else {
+            create_session()
+        };
+        let mut session_data = get_session_data(&session_id).unwrap_or_default();
+        let visits = session_data
+            .entry("visits".to_string())
+            .or_insert("0".to_string());
+        *visits = (visits.parse::<u32>().unwrap() + 1).to_string();
+        update_session(&session_id, session_data);
+        let set_cookie = if self.cookies.get("session_id").is_none() {
+            format!(
+                "Set-Cookie: session_id={}; Path=/; HttpOnly\r\n",
+                session_id
+            )
+        } else {
+            "".to_string()
+        };
+
         let action = find_route(&server_cfg, host, path, method);
         let path_owned = path.to_string();
 
         if method == "POST" {
-            self.serve_post(&path_owned, &server_cfg)?
+            self.serve_post(&path_owned, &server_cfg, &set_cookie)?
         } else if method == "DELETE" {
-            self.serve_delete(&path_owned, &server_cfg)?
+            self.serve_delete(&path_owned, &server_cfg, &set_cookie)?
         } else {
             match action {
-                RouteAction::ServeFile(p) if method == "GET" => self.serve_file(&p, &server_cfg)?,
-                RouteAction::Autoindex(d) if method == "GET" => {
-                    self.serve_autoindex(&d, &server_cfg)?
+                RouteAction::ServeFile(p) if method == "GET" => {
+                    self.serve_file(&p, &server_cfg, &set_cookie)?
                 }
-                RouteAction::Cgi(s, b) => self.run_cgi(&s, &b, &server_cfg)?,
-                RouteAction::Redirect(t) => self.send_redirect(&t)?,
-                RouteAction::Error(code) => self.send_error(code, &server_cfg)?,
-                _ => self.send_error(405, &server_cfg)?,
+                RouteAction::Autoindex(d) if method == "GET" => {
+                    self.serve_autoindex(&d, &server_cfg, &set_cookie)?
+                }
+                RouteAction::Cgi(s, b) => self.run_cgi(&s, &b, &server_cfg, &set_cookie)?,
+                RouteAction::Redirect(t) => self.send_redirect(&t, &set_cookie)?,
+                RouteAction::Error(code) => self.send_error(code, &server_cfg, &set_cookie)?,
+                _ => self.send_error(405, &server_cfg, &set_cookie)?,
             }
         }
         self.stream.shutdown(std::net::Shutdown::Both)?;
@@ -237,11 +274,11 @@ impl RequestContext {
         Ok(())
     }
 
-    fn serve_post(&mut self, path: &str, cfg: &ServerConfig) -> io::Result<()> {
+    fn serve_post(&mut self, path: &str, cfg: &ServerConfig, set_cookie: &str) -> io::Result<()> {
         let body_len = self.body.len();
         println!("serve POST");
         if body_len > cfg.client_max_body_size {
-            return self.send_error(413, cfg);
+            return self.send_error(413, cfg, &set_cookie);
         }
         let upload_dir = PathBuf::from("./uploads");
         fs::create_dir_all(&upload_dir)?;
@@ -252,46 +289,60 @@ impl RequestContext {
             .to_string();
         let upload_path = upload_dir.join(filename);
         fs::write(&upload_path, &self.body)?;
-        let resp = b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n";
-        self.stream.write_all(resp)?;
+        let mut resp = "HTTP/1.1 201 Created\r\nContent-Length: 0\r\n".to_string();
+        if !set_cookie.is_empty() {
+            resp.push_str(set_cookie);
+        }
+        resp.push_str("\r\n");
+        self.stream.write_all(resp.as_bytes())?;
         Ok(())
     }
 
-    fn serve_delete(&mut self, path: &str, cfg: &ServerConfig) -> io::Result<()> {
+    fn serve_delete(&mut self, path: &str, cfg: &ServerConfig, set_cookie: &str) -> io::Result<()> {
         println!("serve DELETE");
         let full_path = PathBuf::from(&cfg.root).join(path.strip_prefix('/').unwrap_or(path));
         if full_path.exists() && full_path.is_file() {
             fs::remove_file(&full_path)?;
-            let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
-            self.stream.write_all(resp)?;
+            let mut resp = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_string();
+            if !set_cookie.is_empty() {
+                resp.push_str(set_cookie);
+            }
+            resp.push_str("\r\n");
+            self.stream.write_all(resp.as_bytes())?;
         } else {
-            return self.send_error(404, cfg);
+            return self.send_error(404, cfg, &set_cookie);
         }
         Ok(())
     }
 
-    fn serve_file(&mut self, path: &Path, cfg: &ServerConfig) -> io::Result<()> {
+    fn serve_file(&mut self, path: &Path, cfg: &ServerConfig, set_cookie: &str) -> io::Result<()> {
         println!("serve file");
         let mut file = match std::fs::File::open(path) {
             Ok(f) => f,
-            Err(_) => return self.send_error(404, cfg),
+            Err(_) => return self.send_error(404, cfg, &set_cookie),
         };
         let mut contents = Vec::new();
         file.read_to_end(&mut contents)?;
-        let resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
-            contents.len()
-        );
+        let mut resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n", contents.len());
+        if !set_cookie.is_empty() {
+            resp.push_str(set_cookie);
+        }
+        resp.push_str("\r\n");
         self.stream.write_all(resp.as_bytes())?;
         self.stream.write_all(&contents)?;
         Ok(())
     }
 
-    fn serve_autoindex(&mut self, dir: &Path, cfg: &ServerConfig) -> io::Result<()> {
+    fn serve_autoindex(
+        &mut self,
+        dir: &Path,
+        cfg: &ServerConfig,
+        set_cookie: &str,
+    ) -> io::Result<()> {
         println!("serve autoindex");
         let entries = match std::fs::read_dir(dir) {
             Ok(entries) => entries,
-            Err(_) => return self.send_error(404, cfg),
+            Err(_) => return self.send_error(404, cfg, &set_cookie),
         };
         let mut entries_vec = entries
             .filter_map(|e| e.ok())
@@ -305,26 +356,32 @@ impl RequestContext {
         }
         html.push_str("</ul></body></html>");
 
-        let resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{}",
+        let mut resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n",
             html.len(),
-            html
         );
+        if !set_cookie.is_empty() {
+            resp.push_str(set_cookie);
+        }
+        resp.push_str("\r\n");
+        resp.push_str(&html);
         self.stream.write_all(resp.as_bytes())?;
         Ok(())
     }
 
-    fn send_redirect(&mut self, target: &str) -> io::Result<()> {
+    fn send_redirect(&mut self, target: &str, set_cookie: &str) -> io::Result<()> {
         println!("redirect");
-        let resp = format!(
-            "HTTP/1.1 301 Moved Permanently\r\nLocation: {}\r\n\r\n",
-            target
-        );
+        let mut resp = format!("HTTP/1.1 301 Moved Permanently\r\nLocation: {}\r\n", target);
+        if !set_cookie.is_empty() {
+            resp.push_str(set_cookie);
+        }
+        resp.push_str("\r\n");
+
         self.stream.write_all(resp.as_bytes())?;
         Ok(())
     }
 
-    fn send_error(&mut self, code: u16, cfg: &ServerConfig) -> io::Result<()> {
+    fn send_error(&mut self, code: u16, cfg: &ServerConfig, set_cookie: &str) -> io::Result<()> {
         println!("send error {:?}", code);
         let (status, default_msg) = match code {
             404 => ("Not Found", "File not found"),
@@ -341,13 +398,17 @@ impl RequestContext {
             default_msg.to_string()
         };
 
-        let resp = format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{}",
+        let mut resp = format!(
+            "HTTP/1.1 {} {}\r\nContent-Type: text/html\r\nContent-Length: {}\r\n",
             code,
             status,
             body.len(),
-            body
         );
+        if !set_cookie.is_empty() {
+            resp.push_str(set_cookie);
+        }
+        resp.push_str("\r\n");
+        resp.push_str(&body);
         self.stream.write_all(resp.as_bytes())?;
         Ok(())
     }
@@ -357,9 +418,10 @@ impl RequestContext {
         script: &Path,
         cgi_bin: &str,
         server_cfg: &ServerConfig,
+        set_cookie: &str,
     ) -> io::Result<()> {
         println!("run cgi");
 
-        self.send_error(501, server_cfg)
+        self.send_error(501, server_cfg, &set_cookie)
     }
 }
