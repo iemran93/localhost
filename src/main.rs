@@ -14,6 +14,7 @@ use std::io;
 use std::net::TcpListener;
 use std::os::fd::AsRawFd;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use sys::sys_helper::*;
 
 lazy_static! {
@@ -23,6 +24,8 @@ lazy_static! {
 
 const EPOLL_EVENT_INIT: libc::epoll_event = libc::epoll_event { events: 0, u64: 0 };
 fn main() -> io::Result<()> {
+    let mut timeouts: HashMap<u64, Instant> = HashMap::new();
+
     let config = Config::from_file("config.conf")
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     println!("config loaded: {:?}", config);
@@ -63,6 +66,7 @@ fn main() -> io::Result<()> {
             let ev = events[i];
             let key = ev.u64;
 
+            // timeout logic
             if server_contexts.contains_key(&key) {
                 let server_ctx = server_contexts.get(&key).unwrap();
                 loop {
@@ -71,6 +75,8 @@ fn main() -> io::Result<()> {
                             stream.set_nonblocking(true)?;
                             let client_key = next_key;
                             next_key += 1;
+                            // timeout
+                            timeouts.insert(client_key, Instant::now());
                             let fd = stream.as_raw_fd();
                             add_interest(epoll_fd, fd, listener_read_event(client_key))?;
 
@@ -105,6 +111,27 @@ fn main() -> io::Result<()> {
                     request_contexts.remove(&key);
                 }
             }
+        }
+
+        let now = Instant::now();
+        let mut to_remove = Vec::new();
+        for (&key, &start) in &timeouts {
+            if now - start > Duration::from_secs(10) {
+                to_remove.push(key);
+            }
+        }
+        for key in to_remove {
+            if let Some(req) = request_contexts.remove(&key) {
+                let fd = req.stream.as_raw_fd();
+                let _ = req.stream.shutdown(std::net::Shutdown::Both);
+                let _ = remove_interest(epoll_fd, fd);
+                unsafe {
+                    libc::close(fd);
+                } // Manual close
+                std::mem::forget(req.stream); // Prevent drop from closing again
+                println!("Force closed timeout key: {}", key);
+            }
+            timeouts.remove(&key);
         }
     }
 }
