@@ -391,6 +391,7 @@ impl RequestContext {
     fn send_error(&mut self, code: u16, cfg: &ServerConfig, set_cookie: &str) -> io::Result<()> {
         println!("send error {:?}", code);
         let (status, default_msg) = match code {
+            400 => ("Bad Request", "Invalid request"),
             404 => ("Not Found", "File not found"),
             403 => ("Forbidden", "Access denied"),
             405 => ("Method Not Allowed", "Method not allowed"),
@@ -400,7 +401,12 @@ impl RequestContext {
         };
 
         let body = if let Some(page) = cfg.error_pages.get(&code) {
-            std::fs::read_to_string(page).unwrap_or(default_msg.to_string())
+            let full_path = if page.starts_with('/') {
+                format!("{}{}", cfg.root, page)
+            } else {
+                page.clone()
+            };
+            std::fs::read_to_string(&full_path).unwrap_or(default_msg.to_string())
         } else {
             default_msg.to_string()
         };
