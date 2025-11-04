@@ -1,1 +1,43 @@
-<h1>Home</h1>
+<html>
+  <body>
+    <h1>Server Demo for Audit</h1>
+
+    <h2>Upload File (POST)</h2>
+    <form action="/upload.txt" method="post" enctype="multipart/form-data">
+      <input type="file" name="file" />
+      <input type="submit" value="Upload" />
+    </form>
+    <p>
+      Test: Upload a small file (under 1MB) → 201 Created. Large file → 413
+      error.
+    </p>
+
+    <h2>Delete File (DELETE)</h2>
+    <button onclick="deleteFile()">Delete /file.txt</button>
+    <script>
+      function deleteFile() {
+        fetch("/file.txt", { method: "DELETE" }).then((res) =>
+          alert(res.status === 200 ? "Deleted" : "Error " + res.status),
+        );
+      }
+    </script>
+    <p>
+      Test: Create /file.txt first (e.g., via POST), then delete → 200 OK.
+      Non-existent → 404.
+    </p>
+
+    <h2>CGI Demo (.py)</h2>
+    <a href="/test.py">Run test.py</a>
+    <p>Test: Click → "Hello from Python!" (or POST data to it).</p>
+
+    <h2>Error Pages</h2>
+    <ul>
+      <li><a href="/nonexistent">Trigger 404 (Not Found)</a></li>
+      <li>
+        <a href="/dir/">Trigger autoindex (if enabled)</a> or 403 (forbidden
+        dir)
+      </li>
+      <li>Use BAD method: curl -X BAD http://127.0.0.1:8000/ → 405</li>
+    </ul>
+  </body>
+</html>

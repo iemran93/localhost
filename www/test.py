@@ -1,2 +1,4 @@
 import sys
-sys.stdout.write("Content-Type: text/html\n\nhello from python")
+print("Content-Type: text/html\n")
+body = sys.stdin.read()
+print("Hello from Python! Body received: " + body)
