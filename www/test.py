@@ -1,3 +1,2 @@
 import sys
-print("Content-Type: text/html\n")
-print("hello py\n")
+sys.stdout.write("Content-Type: text/html\n\nhello from python")

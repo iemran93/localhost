@@ -451,30 +451,40 @@ impl RequestContext {
         }
 
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        println!("stdout from cgi {:?}", stdout);
+        println!("stdout bytes: {:?}", stdout.as_bytes());
+        let (headers, body): (&str, &str) = {
+            let bytes = stdout.as_bytes();
+            if bytes.starts_with(b"\n") {
+                ("", &stdout[1..])
+            } else if let Some(pos) = stdout.find("\r\n\r\n") {
+                (&stdout[..pos], &stdout[pos + 4..])
+            } else if let Some(pos) = stdout.find("\n\n") {
+                (&stdout[..pos], &stdout[pos + 2..])
+            } else {
+                return self.send_error(500, cfg, set_cookie);
+            }
+        };
 
-        let mut headers = "";
-        let mut body = "";
-        let separator = if stdout.contains("\r\n\r\n") {
-            "\r\n\r\n"
+        println!("body before trim: {:?}", body);
+        println!("body before trim bytes: {:?}", body.as_bytes());
+        let body = if body.ends_with('\n') {
+            &body[..body.len() - 1]
         } else {
-            "\n\n"
+            body
         };
-        if let Some(split) = stdout.find(&separator) {
-            let sep_len = separator.len();
-            headers = &stdout[..split];
-            body = &stdout[split + sep_len..];
-        } else {
-            return self.send_error(500, cfg, set_cookie);
-        };
+        println!("body after trim: {:?}", body);
+        println!("body after trim len: {}", body.len());
+        println!("body after trim bytes: {:?}", body.as_bytes());
 
         let mut resp = "HTTP/1.1 200 OK\r\n".to_string();
         resp.push_str(headers);
-        resp.push_str("\r\nContent-Length: ");
-        resp.push_str(&body.len().to_string());
         if !set_cookie.is_empty() {
             resp.push_str("\r\n");
             resp.push_str(set_cookie);
         }
+        resp.push_str("\r\nContent-Length: ");
+        resp.push_str(&body.len().to_string());
         resp.push_str("\r\n\r\n");
         self.stream.write_all(resp.as_bytes())?;
         self.stream.write_all(body.as_bytes())?;
