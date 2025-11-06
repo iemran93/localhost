@@ -5,6 +5,7 @@ use std::path::PathBuf;
 pub enum RouteAction {
     ServeFile(PathBuf),
     Autoindex(PathBuf),
+    Upload,
     Cgi(PathBuf, String),
     Redirect(String),
     Error(u16),
@@ -28,6 +29,10 @@ pub fn find_route(server_cfg: &ServerConfig, host: &str, path: &str, method: &st
         .any(|m| m.to_uppercase() == method.to_uppercase())
     {
         return RouteAction::Error(405);
+    }
+
+    if location.path == "/upload" && method == "POST" {
+        return RouteAction::Upload;
     }
 
     let root = if !location.root.is_empty() {

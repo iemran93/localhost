@@ -2,6 +2,7 @@ use super::body::*;
 use super::headers::*;
 use super::request_line::*;
 use crate::config::config::ServerConfig;
+use crate::response::response::*;
 use crate::router::router::*;
 use crate::session::session::*;
 use crate::sys::sys_helper::*;
@@ -254,6 +255,9 @@ impl RequestContext {
 
         match action {
             RouteAction::Cgi(s, b) => self.run_cgi(&s, &b, &server_cfg, &set_cookie)?,
+            RouteAction::Upload if method == "POST" => {
+                self.serve_upload(&server_cfg, &set_cookie)?
+            }
             _ => {
                 if method == "POST" {
                     self.serve_post(&path_owned, &server_cfg, &set_cookie)?
@@ -385,6 +389,111 @@ impl RequestContext {
         resp.push_str("\r\n");
 
         self.stream.write_all(resp.as_bytes())?;
+        Ok(())
+    }
+
+    fn serve_upload(&mut self, cfg: &ServerConfig, set_cookie: &str) -> io::Result<()> {
+        // check body size
+        if self.body.len() > cfg.client_max_body_size {
+            return self.send_error(413, cfg, set_cookie);
+        }
+
+        // check content-type
+        let empty_str = "".to_string();
+        let ct = self.headers.0.get("content-type").unwrap_or(&empty_str);
+        if !ct.starts_with("multipart/form-data") {
+            return self.send_error(400, cfg, set_cookie);
+        }
+
+        let boundary = ct.split("boundary=").nth(1).unwrap_or("").trim();
+        if boundary.is_empty() {
+            return self.send_error(400, cfg, set_cookie);
+        }
+
+        let boundary_start = format!("--{}", boundary);
+        let boundary_end = format!("--{}--", boundary);
+        let boundary_start = boundary_start.as_bytes();
+        let boundary_end = boundary_end.as_bytes();
+
+        let mut position = 0;
+        let body_bytes = &self.body;
+
+        let mut filename = String::new();
+        let mut part_body: Vec<_> = vec![];
+
+        while position < body_bytes.len() {
+            if body_bytes[position..].starts_with(boundary_start) {
+                position += boundary_start.len();
+                if body_bytes[position..].starts_with(b"\r\n") {
+                    position += 2; // Skip \r\n
+                } else if body_bytes[position..].starts_with(b"\n") {
+                    position += 1; // Skip \n
+                }
+
+                // Parse headers
+                let mut part_headers = HashMap::new();
+                loop {
+                    let line_end = body_bytes[position..]
+                        .iter()
+                        .position(|&b| b == b'\n')
+                        .unwrap_or(0);
+                    let line = String::from_utf8_lossy(&body_bytes[position..position + line_end])
+                        .trim()
+                        .to_string();
+                    position += line_end + 1; // Skip line + \n
+
+                    if line.is_empty() {
+                        break; // End of headers
+                    }
+                    if let Some((key, value)) = line.split_once(':') {
+                        part_headers.insert(key.trim().to_lowercase(), value.trim().to_string());
+                    }
+                }
+
+                // Extract filename from disposition
+                filename = "upload.bin".to_string();
+                if let Some(disp) = part_headers.get("content-disposition") {
+                    if let Some(f) = disp.split("filename=\"").nth(1) {
+                        filename = f.split('"').next().unwrap_or("upload.bin").to_string();
+                    }
+                }
+
+                // Collect part body
+                part_body = Vec::new();
+                while !body_bytes[position..].starts_with(boundary_start)
+                    && !body_bytes[position..].starts_with(boundary_end)
+                {
+                    part_body.push(body_bytes[position]);
+                    position += 1;
+                }
+
+                // Save file
+                let upload_dir = PathBuf::from("./uploads");
+                fs::create_dir_all(&upload_dir)?;
+                let upload_path = upload_dir.join(&filename);
+                fs::write(upload_path, &part_body)?;
+
+                // Skip to next part
+                if body_bytes[position..].starts_with(boundary_end) {
+                    break;
+                }
+            } else {
+                position += 1;
+            }
+        }
+
+        let success_html = upload_success(&filename, part_body.len());
+        let mut resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n",
+            success_html.len()
+        );
+        if !set_cookie.is_empty() {
+            resp.push_str(set_cookie);
+        }
+        resp.push_str("\r\n");
+        resp.push_str(&success_html);
+        self.stream.write_all(resp.as_bytes())?;
+
         Ok(())
     }
 
