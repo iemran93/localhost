@@ -117,8 +117,11 @@ fn main() -> io::Result<()> {
         let now = Instant::now();
         let mut to_remove = Vec::new();
         for (&key, &start) in &timeouts {
-            if now - start > Duration::from_secs(10) {
-                to_remove.push(key);
+            if let Some(req) = request_contexts.get(&key) {
+                let timeout = req.server_config.as_ref().unwrap().conn_timeout;
+                if now - start > Duration::from_secs(timeout) {
+                    to_remove.push(key);
+                }
             }
         }
         for key in to_remove {

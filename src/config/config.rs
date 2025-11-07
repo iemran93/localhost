@@ -20,6 +20,7 @@ pub struct ServerConfig {
     pub error_pages: HashMap<u16, String>,
     pub client_max_body_size: usize,
     pub locations: Vec<Location>,
+    pub conn_timeout: u64,
 }
 
 #[derive(Debug)]
@@ -52,6 +53,7 @@ impl Config {
                     root: "".to_string(),
                     error_pages: HashMap::new(),
                     client_max_body_size: 1_048_576, // 1MB default
+                    conn_timeout: 30,                // 30 default
                     locations: vec![],
                 });
             } else if line == "}" {
@@ -135,6 +137,13 @@ fn parse_server_directive(
             server.server_name = value.split_whitespace().map(|s| s.to_string()).collect();
         }
         "root" => server.root = value.to_string(),
+        "connection_timeout" => {
+            let secs: u64 = value.parse().map_err(|_| "Invalid timeout")?;
+            if secs == 0 {
+                return Err("Timeout cannot be 0".to_string());
+            }
+            server.conn_timeout = secs;
+        }
         "client_max_body_size" => {
             let size = parse_size(value)?;
             server.client_max_body_size = size;
