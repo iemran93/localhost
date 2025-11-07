@@ -235,20 +235,27 @@ impl RequestContext {
         } else {
             create_session()
         };
-        let mut session_data = get_session_data(&session_id).unwrap_or_default();
-        let visits = session_data
-            .entry("visits".to_string())
-            .or_insert("0".to_string());
-        *visits = (visits.parse::<u32>().unwrap() + 1).to_string();
-        update_session(&session_id, session_data);
+
         let set_cookie = if self.cookies.get("session_id").is_none() {
             format!(
-                "Set-Cookie: session_id={}; Path=/; HttpOnly\r\n",
+                "Set-Cookie: session_id={}; Path=/; HttpOnly; SameSite=Lax\r\n",
                 session_id
             )
         } else {
             "".to_string()
         };
+
+        // fro session demo
+        if path == "/session" {
+            let mut session_data = get_session_data(&session_id).unwrap_or_default();
+            let visits = session_data
+                .entry("visits".to_string())
+                .or_insert("0".to_string());
+            *visits = (visits.parse::<u32>().unwrap() + 1).to_string();
+            update_session(&session_id, session_data);
+
+            return self.serve_session(&server_cfg, &set_cookie, &session_id);
+        }
 
         let action = find_route(&server_cfg, host, path, method);
         let path_owned = path.to_string();
@@ -388,6 +395,33 @@ impl RequestContext {
         }
         resp.push_str("\r\n");
 
+        self.stream.write_all(resp.as_bytes())?;
+        Ok(())
+    }
+
+    fn serve_session(
+        &mut self,
+        cfg: &ServerConfig,
+        set_cookie: &str,
+        session_id: &str,
+    ) -> io::Result<()> {
+        println!("serve session");
+        let mut session_data: HashMap<String, String> = HashMap::new();
+        if let Some(sd) = get_session_data(session_id) {
+            session_data = sd;
+        }
+
+        let html = session_success(&session_id, &session_data);
+
+        let mut resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n",
+            html.len(),
+        );
+        if !set_cookie.is_empty() {
+            resp.push_str(set_cookie);
+        }
+        resp.push_str("\r\n");
+        resp.push_str(&html);
         self.stream.write_all(resp.as_bytes())?;
         Ok(())
     }

@@ -6,6 +6,7 @@ pub enum RouteAction {
     ServeFile(PathBuf),
     Autoindex(PathBuf),
     Upload,
+    Session,
     Cgi(PathBuf, String),
     Redirect(String),
     Error(u16),
@@ -31,6 +32,9 @@ pub fn find_route(server_cfg: &ServerConfig, host: &str, path: &str, method: &st
         return RouteAction::Error(405);
     }
 
+    if location.path == "/session" && method == "GET" {
+        return RouteAction::Session;
+    }
     if location.path == "/upload" && method == "POST" {
         return RouteAction::Upload;
     }
