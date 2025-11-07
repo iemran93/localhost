@@ -60,10 +60,12 @@ pub fn find_route(server_cfg: &ServerConfig, host: &str, path: &str, method: &st
     }
 
     if full_path.is_dir() {
-        for index in &location.index {
-            let index_path = full_path.join(index);
-            if index_path.is_file() {
-                return RouteAction::ServeFile(index_path);
+        if !location.index.is_empty() {
+            for index in &location.index {
+                let index_path = full_path.join(index);
+                if index_path.is_file() {
+                    return RouteAction::ServeFile(index_path);
+                }
             }
         }
 
@@ -85,11 +87,8 @@ fn find_best_location<'a>(locations: &'a [Location], path: &str) -> Option<&'a L
     let mut best: Option<&Location> = None;
     let mut best_len = 0;
 
-    println!("Trying to match path: {}", path);
     for loc in locations {
-        println!("  vs location: '{}'", loc.path);
         if path.starts_with(&loc.path) {
-            println!("  → MATCH!");
             let len = loc.path.len();
             if len > best_len {
                 best_len = len;
@@ -97,5 +96,6 @@ fn find_best_location<'a>(locations: &'a [Location], path: &str) -> Option<&'a L
             }
         }
     }
+    println!("best location {:?}", best);
     best
 }

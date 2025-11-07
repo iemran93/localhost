@@ -85,7 +85,7 @@ impl Config {
                 current_location = Some(Location {
                     path,
                     root: "".to_string(),
-                    index: vec!["index.html".to_string()],
+                    index: Vec::new(),
                     autoindex: false,
                     methods: vec!["GET".to_string(), "POST".to_string()],
                     cgi: None,
