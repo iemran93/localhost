@@ -6,11 +6,11 @@ mod server;
 mod session;
 mod sys;
 
-use config::config::Config;
+use config::config::{Config, ServerConfig};
 use lazy_static::lazy_static;
 use request::request::RequestContext;
 use server::server_context::ServerContext;
-use std::collections::HashMap;
+use std::collections::{hash_map::Entry, HashMap};
 use std::io;
 use std::net::TcpListener;
 use std::os::fd::AsRawFd;
@@ -24,6 +24,7 @@ lazy_static! {
 }
 
 const EPOLL_EVENT_INIT: libc::epoll_event = libc::epoll_event { events: 0, u64: 0 };
+
 fn main() -> io::Result<()> {
     let mut timeouts: HashMap<u64, Instant> = HashMap::new();
 
@@ -32,25 +33,32 @@ fn main() -> io::Result<()> {
     println!("config loaded: {:?}", config);
 
     let epoll_fd = epoll_create()?;
-    let mut server_contexts: HashMap<u64, ServerContext> = HashMap::new();
+    let mut server_contexts: HashMap<u64, ServerContext> = HashMap::new(); // listener only
     let mut request_contexts: HashMap<u64, RequestContext> = HashMap::new();
     let mut next_key = 100;
 
-    for server_cfg in config.servers {
-        let listener = TcpListener::bind(&server_cfg.listen)?;
-        listener.set_nonblocking(true)?;
+    let mut bound_listeners: HashMap<String, TcpListener> = HashMap::new();
+    let all_server_configs: Vec<ServerConfig> = config.servers.clone();
+
+    for server_cfg in &config.servers {
+        let addr = &server_cfg.listen;
+
+        let listener = match bound_listeners.entry(addr.clone()) {
+            Entry::Occupied(e) => e.get().try_clone()?,
+            Entry::Vacant(e) => {
+                let l = TcpListener::bind(addr)?;
+                l.set_nonblocking(true)?;
+                e.insert(l).try_clone()?
+            }
+        };
+
         let fd = listener.as_raw_fd();
         let key = next_key;
         next_key += 1;
 
         add_interest(epoll_fd, fd, listener_read_event(key))?;
-        server_contexts.insert(
-            key,
-            ServerContext {
-                config: server_cfg,
-                listener,
-            },
-        );
+
+        server_contexts.insert(key, ServerContext { listener });
     }
 
     let mut events = vec![EPOLL_EVENT_INIT; 1024];
@@ -67,7 +75,6 @@ fn main() -> io::Result<()> {
             let ev = events[i];
             let key = ev.u64;
 
-            // timeout logic
             if server_contexts.contains_key(&key) {
                 let server_ctx = server_contexts.get(&key).unwrap();
                 loop {
@@ -76,15 +83,14 @@ fn main() -> io::Result<()> {
                             stream.set_nonblocking(true)?;
                             let client_key = next_key;
                             next_key += 1;
-                            // timeout
-                            timeouts.insert(client_key, Instant::now());
                             let fd = stream.as_raw_fd();
                             add_interest(epoll_fd, fd, listener_read_event(client_key))?;
 
                             let mut req_ctx = RequestContext::new(stream);
-                            req_ctx.server_config = Some(server_ctx.config.clone());
+                            req_ctx.all_server_configs = all_server_configs.clone();
                             request_contexts.insert(client_key, req_ctx);
                             println!("new client: {} → key {}", addr, client_key);
+                            timeouts.insert(client_key, Instant::now());
                         }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                         Err(e) => {
@@ -118,9 +124,10 @@ fn main() -> io::Result<()> {
         let mut to_remove = Vec::new();
         for (&key, &start) in &timeouts {
             if let Some(req) = request_contexts.get(&key) {
-                let timeout = req.server_config.as_ref().unwrap().conn_timeout;
-                if now - start > Duration::from_secs(timeout) {
-                    to_remove.push(key);
+                if let Some(cfg) = &req.server_config {
+                    if now - start > Duration::from_secs(cfg.conn_timeout) {
+                        to_remove.push(key);
+                    }
                 }
             }
         }
@@ -131,8 +138,8 @@ fn main() -> io::Result<()> {
                 let _ = remove_interest(epoll_fd, fd);
                 unsafe {
                     libc::close(fd);
-                } // Manual close
-                std::mem::forget(req.stream); // Prevent drop from closing again
+                }
+                std::mem::forget(req.stream);
                 println!("Force closed timeout key: {}", key);
             }
             timeouts.remove(&key);

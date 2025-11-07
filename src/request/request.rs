@@ -26,6 +26,7 @@ pub struct RequestContext {
     pub body: Vec<u8>,
     pub server_config: Option<ServerConfig>,
     pub cookies: HashMap<String, String>,
+    pub all_server_configs: Vec<ServerConfig>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -47,6 +48,7 @@ impl RequestContext {
             body: vec![],
             server_config: None,
             cookies: HashMap::new(),
+            all_server_configs: vec![],
         }
     }
 
@@ -215,12 +217,19 @@ impl RequestContext {
     }
 
     pub fn write_cb(&mut self, key: u64, epoll_fd: RawFd) -> io::Result<()> {
-        let server_cfg = self.server_config.as_ref().unwrap().clone();
-
-        let def_host = "".to_string();
-        let host = self.headers.0.get("host").unwrap_or(&def_host);
+        let host = self.headers.0.get("host").map(|s| s.as_str()).unwrap_or("");
         let path = &self.request_line.target;
         let method = &self.request_line.method;
+
+        let server_cfg = self
+            .all_server_configs
+            .iter()
+            .find(|cfg| {
+                cfg.server_name.is_empty() || cfg.server_name.iter().any(|name| name == host)
+            })
+            .cloned()
+            .unwrap_or_else(|| self.all_server_configs[0].clone());
+        self.server_config = Some(server_cfg.clone());
 
         println!("write_cb() triggered!");
         println!("Requested path: {}", path);
